@@ -1,0 +1,91 @@
+# AVADESK-921 (SOC 2 ticket 134): a production desktop release reaches
+# customers only after someone approves it in GitHub.
+#
+# The release scripts (compile-build-sign-release-v2.bat and
+# compile-build-sign-release-local-mac.bat) upload each release as a DRAFT,
+# which auto-update ignores, and start this workflow. The `check` job shows the
+# draft's files in the run summary. The `publish` job runs in the
+# `desktop-release-production` environment, so it waits for a reviewer (the
+# releaser may approve), then publishes the draft as the latest release.
+# GitHub keeps who approved and when, on the run and in the environment's
+# deployment history: that is the release-approval evidence (CO-05).
+# Setup: Docs/MAC_RELEASE.md, "Release approval".
+
+name: Publish desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Draft release to publish, e.g. v1.12.9"
+        required: true
+        type: string
+      windows_only:
+        description: "Publish without a Mac build (latest-mac.yml)"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-desktop-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Show the draft's files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$TAG is not a production release tag (vX.Y.Z)."
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,targetCommitish,assets > release.json
+          jq -e '.isDraft' release.json > /dev/null || {
+            echo "::error::$TAG is not a draft: it is already published."
+            exit 1
+          }
+          {
+            echo "## $TAG, waiting for approval"
+            echo
+            echo "Commit: \`$(jq -r .targetCommitish release.json)\`"
+            echo
+            echo "| File | Size |"
+            echo "|---|---|"
+            jq -r '.assets[] | "| \(.name) | \(.size) |"' release.json
+            echo
+            echo "Approve with **Review deployments** above. Customers get it once approved."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish to customers
+    needs: check
+    runs-on: ubuntu-latest
+    environment: desktop-release-production
+    steps:
+      - name: Publish the approved draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          WINDOWS_ONLY: ${{ inputs.windows_only }}
+        run: |
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets > release.json
+          jq -e '.isDraft' release.json > /dev/null || { echo "::error::$TAG is no longer a draft."; exit 1; }
+          jq -e '[.assets[].name] | index("latest.yml")' release.json > /dev/null || {
+            echo "::error::$TAG has no latest.yml (the Windows build)."
+            exit 1
+          }
+          if [[ "$WINDOWS_ONLY" != "true" ]] && ! jq -e '[.assets[].name] | index("latest-mac.yml")' release.json > /dev/null; then
+            echo "::error::$TAG has no latest-mac.yml. Upload the Mac build, or rerun with windows_only."
+            exit 1
+          fi
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+          echo "Published $TAG." >> "$GITHUB_STEP_SUMMARY"
